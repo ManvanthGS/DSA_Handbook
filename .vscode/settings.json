@@ -10,6 +10,7 @@
     "C_Cpp.formatting": "clangFormat",
 
     "C_Cpp.intelliSenseEngine": "default",
+    "editor.inlineSuggest.enabled": false,
     "files.associations": {
         "array": "cpp",
         "string": "cpp",
