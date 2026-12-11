@@ -14,6 +14,7 @@ FetchContent_MakeAvailable(googletest)
 # Test Sources
 set(TEST_SOURCES
     array_test.cpp
+    spsc_queue_test.cpp
     test_main.cpp
 )
 
