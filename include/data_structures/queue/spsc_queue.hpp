@@ -3,52 +3,85 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <utility>
 
 template <typename T>
 class SPSCQueue
 {
   private:
-    uint32_t capacity;
-    std::unique_ptr<T[]> buffer;
-    alignas(64) std::atomic<uint32_t> front{0};
-    alignas(64) std::atomic<uint32_t> rear{0};
+    uint32_t capacity_;
+    std::unique_ptr<T[]> buffer_;
+
+    // consumers cache line
+    alignas(64) std::atomic<uint32_t> front_{0};
+    uint32_t rear_cached_{0};
+
+    // producers cache line
+    alignas(64) std::atomic<uint32_t> rear_{0};
+    uint32_t front_cached_{0};
 
   public:
-    explicit SPSCQueue(uint32_t capacity) : capacity(capacity + 1)
+    explicit SPSCQueue(uint32_t capacity) : capacity_(capacity + 1)
     {
-        buffer = std::make_unique<T[]>(this->capacity);
+        buffer_ = std::make_unique<T[]>(capacity_);
     };
     ~SPSCQueue() = default;
 
-    bool empty()
+    bool empty() const noexcept
     {
-        return front == rear;
+        return front_.load(std::memory_order_acquire) ==
+               rear_.load(std::memory_order_acquire);
     }
 
-    bool full()
+    bool full() const noexcept
     {
-        return (rear + 1) % capacity == front;
+        return (rear_.load(std::memory_order_acquire) + 1) % capacity_ ==
+               front_.load(std::memory_order_acquire);
     }
 
-    bool try_push(T& val)
+    // R Value overload for push
+    bool try_push(T&& val)
     {
-        if (full())
+        const uint32_t r = rear_.load(std::memory_order_relaxed);
+        const uint32_t next_r = (r + 1) % capacity_;
+        if (next_r == front_cached_)
         {
-            return false;
+            front_cached_ = front_.load(std::memory_order_acquire);
+            if (next_r == front_cached_)
+                return false;
         }
-        buffer[rear] = val;
-        rear = (rear + 1) % capacity;
+        buffer_[r] = std::move(val);
+        rear_.store(next_r, std::memory_order_release);
+        return true;
+    }
+
+    // L value overload for push, using const works for both L values
+    bool try_push(const T& val)
+    {
+        const uint32_t r = rear_.load(std::memory_order_relaxed);
+        const uint32_t next_r = (r + 1) % capacity_;
+        if (next_r == front_cached_)
+        {
+            front_cached_ = front_.load(std::memory_order_acquire);
+            if (next_r == front_cached_)
+                return false;
+        }
+        buffer_[r] = val;
+        rear_.store(next_r, std::memory_order_release);
         return true;
     }
 
     bool try_pop(T& val)
     {
-        if (empty())
+        const uint32_t f = front_.load(std::memory_order_relaxed);
+        if (f == rear_cached_)
         {
-            return false;
+            rear_cached_ = rear_.load(std::memory_order_acquire);
+            if (f == rear_cached_)
+                return false;
         }
-        val = buffer[front];
-        front = (front + 1) % capacity;
+        val = std::move(buffer_[f]);
+        front_.store((f + 1) % capacity_, std::memory_order_release);
         return true;
     }
 };
