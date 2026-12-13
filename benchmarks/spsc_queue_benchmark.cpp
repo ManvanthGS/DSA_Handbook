@@ -1,16 +1,15 @@
 /**
  * @file spsc_queue_benchmark.cpp
- * @brief Lightweight standalone benchmark harness for SPSCQueue.
+ * @brief Lightweight multi-run standalone benchmark harness for SPSCQueue.
  *
  * Scenarios covered:
  * 1. Ping-Pong Round-Trip Latency (RTT / 2 for one-way core-to-core latency)
- * 2. Sustained Peak Concurrent Throughput (M items/s and GiB/s)
+ * 2. Sustained Peak Concurrent Throughput (M ops/s and GiB/s)
  * 3. Uncontended Single-Thread Push / Pop (throughput and isolated per-op latency)
  * 4. Empty / Full Boundary Behavior (failed try_push/try_pop + empty-spin contention)
  *
- * Swept parameters:
- * - Payload sizes: 8B, 64B, 256B, 1KB (1024B), 4KB (4096B)
- * - Capacities:    64 (L1-sized, high contention) and 65536 (L2/L3-sized)
+ * Every scenario executes across N runs (default: 5, override via --runs=N) and reports
+ * the median across runs along with run-to-run spread% ((max - min) / median * 100).
  */
 
 #include "data_structures/queue/spsc_queue.hpp"
@@ -61,12 +60,14 @@ struct ThroughputResult
     double nsPerOp{0.0};
     double mOpsPerSec{0.0};
     double bytesPerSec{0.0};
+    double spreadPct{0.0};
 };
 
 struct LatencyRow
 {
     std::string label;
     LatencyStats stats;
+    double p50SpreadPct{0.0};
 };
 
 std::string formatPayloadName(std::size_t bytes)
@@ -103,71 +104,119 @@ void printSectionHeader(const std::string& title)
 void printThroughputTable(const std::vector<ThroughputResult>& rows, bool showBandwidth)
 {
     std::cout << std::left << std::setw(26) << "Case" << std::right << std::setw(12)
-              << "ns/op" << std::setw(14) << "M ops/s";
+              << "ns/op" << std::setw(12) << "M ops/s";
     if (showBandwidth)
     {
-        std::cout << std::setw(15) << "Bandwidth";
+        std::cout << std::setw(14) << "Bandwidth";
     }
-    std::cout << "\n" << std::string(showBandwidth ? 67 : 52, '-') << "\n";
+    std::cout << std::setw(11) << "spread" << "\n"
+              << std::string(showBandwidth ? 75 : 61, '-') << "\n";
 
     std::cout << std::fixed << std::setprecision(2);
     for (const auto& r : rows)
     {
         std::cout << std::left << std::setw(26) << r.label << std::right << std::setw(12)
-                  << r.nsPerOp << std::setw(14) << r.mOpsPerSec;
+                  << r.nsPerOp << std::setw(12) << r.mOpsPerSec;
         if (showBandwidth)
         {
-            std::cout << std::setw(15) << formatBytesPerSec(r.bytesPerSec);
+            std::cout << std::setw(14) << formatBytesPerSec(r.bytesPerSec);
         }
-        std::cout << "\n";
+        std::cout << std::setw(10) << r.spreadPct << "%\n";
     }
 }
 
 void printLatencyTable(const std::vector<LatencyRow>& rows)
 {
-    std::cout << std::left << std::setw(30) << "Case" << std::right << std::setw(12)
-              << "mean (ns)" << std::setw(12) << "p50 (ns)" << std::setw(12)
-              << "p99 (ns)" << std::setw(12) << "p99.9 (ns)" << std::setw(13)
-              << "max (ns)" << "\n"
-              << std::string(91, '-') << "\n";
+    std::cout << std::left << std::setw(30) << "Case" << std::right << std::setw(11)
+              << "mean (ns)" << std::setw(11) << "p50 (ns)" << std::setw(11)
+              << "p99 (ns)" << std::setw(11) << "p99.9 (ns)" << std::setw(13)
+              << "max (ns)" << std::setw(11) << "p50 sprd" << "\n"
+              << std::string(108, '-') << "\n";
 
     std::cout << std::fixed << std::setprecision(2);
     for (const auto& r : rows)
     {
-        std::cout << std::left << std::setw(30) << r.label << std::right << std::setw(12)
-                  << r.stats.mean_ns << std::setw(12) << r.stats.p50_ns << std::setw(12)
-                  << r.stats.p99_ns << std::setw(12) << r.stats.p999_ns << std::setw(13)
-                  << r.stats.max_ns << "\n";
+        std::cout << std::left << std::setw(30) << r.label << std::right << std::setw(11)
+                  << r.stats.mean_ns << std::setw(11) << r.stats.p50_ns << std::setw(11)
+                  << r.stats.p99_ns << std::setw(11) << r.stats.p999_ns << std::setw(13)
+                  << r.stats.max_ns << std::setw(10) << r.p50SpreadPct << "%\n";
     }
 }
 
-template <typename TrialFn>
-uint64_t medianCycleTrials(std::size_t trials, TrialFn&& fn)
+double medianAndSpread(std::vector<double>& values, double& spreadPct)
 {
-    std::vector<uint64_t> results(trials, 0);
-    for (std::size_t i = 0; i < trials; ++i)
+    if (values.empty())
     {
-        results[i] = fn();
+        spreadPct = 0.0;
+        return 0.0;
     }
-    std::sort(results.begin(), results.end());
-    return results[trials / 2];
+    std::sort(values.begin(), values.end());
+    const double median = values[values.size() / 2];
+    spreadPct = (median > 0.0) ? ((values.back() - values.front()) / median * 100.0) : 0.0;
+    return median;
 }
 
-ThroughputResult makeThroughputResult(const std::string& label,
-                                      uint64_t items,
-                                      std::size_t payloadBytes,
-                                      uint64_t elapsedCycles,
-                                      const TscCalibration& cal)
+template <typename MemberFn>
+double medianStatField(const std::vector<LatencyStats>& runs, MemberFn&& getter)
 {
-    const double elapsedNs = cycles_to_ns(elapsedCycles, cal.ns_per_cycle);
-    const double elapsedSec = elapsedNs * 1e-9;
-    const double opsPerSec =
-        (elapsedSec > 0.0) ? (static_cast<double>(items) / elapsedSec) : 0.0;
+    std::vector<double> vals;
+    vals.reserve(runs.size());
+    for (const auto& r : runs)
+    {
+        vals.push_back(getter(r));
+    }
+    std::sort(vals.begin(), vals.end());
+    return vals[vals.size() / 2];
+}
+
+LatencyRow aggregateLatencyRuns(const std::string& label,
+                                const std::vector<LatencyStats>& runs)
+{
+    std::vector<double> p50s;
+    p50s.reserve(runs.size());
+    for (const auto& r : runs)
+    {
+        p50s.push_back(r.p50_ns);
+    }
+
+    double p50Spread = 0.0;
+    const double medianP50 = medianAndSpread(p50s, p50Spread);
+
+    LatencyStats agg;
+    agg.mean_ns = medianStatField(runs, [](const LatencyStats& s) { return s.mean_ns; });
+    agg.p50_ns = medianP50;
+    agg.p90_ns = medianStatField(runs, [](const LatencyStats& s) { return s.p90_ns; });
+    agg.p99_ns = medianStatField(runs, [](const LatencyStats& s) { return s.p99_ns; });
+    agg.p999_ns = medianStatField(runs, [](const LatencyStats& s) { return s.p999_ns; });
+    agg.min_ns = medianStatField(runs, [](const LatencyStats& s) { return s.min_ns; });
+    agg.max_ns = medianStatField(runs, [](const LatencyStats& s) { return s.max_ns; });
+
+    return {label, agg, p50Spread};
+}
+
+ThroughputResult makeThroughputResultFromRuns(const std::string& label,
+                                              uint64_t items,
+                                              std::size_t payloadBytes,
+                                              const std::vector<uint64_t>& runCycles,
+                                              const TscCalibration& cal)
+{
+    std::vector<double> nsPerOps;
+    nsPerOps.reserve(runCycles.size());
+    for (uint64_t c : runCycles)
+    {
+        const double elapsedNs = cycles_to_ns(c, cal.ns_per_cycle);
+        nsPerOps.push_back((items > 0) ? (elapsedNs / static_cast<double>(items)) : 0.0);
+    }
+
+    double spreadPct = 0.0;
+    const double medianNsPerOp = medianAndSpread(nsPerOps, spreadPct);
+    const double opsPerSec = (medianNsPerOp > 0.0) ? (1e9 / medianNsPerOp) : 0.0;
     return {
         label,
-        (items > 0) ? (elapsedNs / static_cast<double>(items)) : 0.0,
+        medianNsPerOp,
         opsPerSec / 1e6,
         opsPerSec * static_cast<double>(payloadBytes),
+        spreadPct,
     };
 }
 
@@ -216,7 +265,7 @@ constexpr uint64_t singleThreadThroughputItems()
 // ============================================================================
 
 template <typename PayloadT>
-LatencyRow benchPingPongOneWay(const TscCalibration& cal)
+LatencyRow benchPingPongOneWay(std::size_t numRuns, const TscCalibration& cal)
 {
     const auto [coreA, coreB] = pick_distinct_cores();
     constexpr std::size_t kSamples = latencySampleCount<PayloadT>();
@@ -225,16 +274,21 @@ LatencyRow benchPingPongOneWay(const TscCalibration& cal)
     alignas(64) SPSCQueue<PayloadT> q1(64);
     alignas(64) SPSCQueue<PayloadT> q2(64);
     std::vector<uint32_t> rttCycles(kSamples, 0);
+    std::vector<LatencyStats> runStats;
+    runStats.reserve(numRuns);
+
     alignas(64) std::atomic<bool> threadBReady{false};
 
     std::thread threadB([&]() {
         pin_current_thread(coreB);
+        elevate_benchmark_thread();
         threadBReady.store(true, std::memory_order_release);
 
         PayloadT msg{};
-        for (std::size_t i = 0; i < kWarmup + kSamples; ++i)
+        const std::size_t totalHops = kWarmup + (numRuns * kSamples);
+        for (std::size_t i = 0; i < totalHops; ++i)
         {
-            while ((msg = q1.try_pop()).seq == 0)
+            while (!q1.try_pop(msg))
             {
             }
             while (!q2.try_push(msg))
@@ -244,6 +298,7 @@ LatencyRow benchPingPongOneWay(const TscCalibration& cal)
     });
 
     pin_current_thread(coreA);
+    elevate_benchmark_thread();
     while (!threadBReady.load(std::memory_order_acquire))
     {
     }
@@ -256,34 +311,35 @@ LatencyRow benchPingPongOneWay(const TscCalibration& cal)
         while (!q1.try_push(outbound))
         {
         }
-        while ((reply = q2.try_pop()).seq == 0)
+        while (!q2.try_pop(reply))
         {
         }
         do_not_optimize(reply);
     }
 
-    for (std::size_t i = 0; i < kSamples; ++i)
+    for (std::size_t r = 0; r < numRuns; ++r)
     {
-        outbound.seq = i + 1;
-        const uint64_t t0 = read_tsc_start();
-        while (!q1.try_push(outbound))
+        for (std::size_t i = 0; i < kSamples; ++i)
         {
+            outbound.seq = i + 1;
+            const uint64_t t0 = read_tsc_start();
+            while (!q1.try_push(outbound))
+            {
+            }
+            while (!q2.try_pop(reply))
+            {
+            }
+            const uint64_t t1 = read_tsc_end();
+            do_not_optimize(reply);
+            rttCycles[i] =
+                static_cast<uint32_t>(net_cycles(t0, t1, cal.timer_overhead_cycles));
         }
-        while ((reply = q2.try_pop()).seq == 0)
-        {
-        }
-        const uint64_t t1 = read_tsc_end();
-        do_not_optimize(reply);
-        rttCycles[i] =
-            static_cast<uint32_t>(net_cycles(t0, t1, cal.timer_overhead_cycles));
+        runStats.push_back(compute_latency_stats(rttCycles, cal.ns_per_cycle * 0.5));
     }
 
     threadB.join();
-
-    return {
-        formatPayloadName(sizeof(PayloadT)) + " (cap=64)",
-        compute_latency_stats(rttCycles, cal.ns_per_cycle * 0.5),
-    };
+    return aggregateLatencyRuns(formatPayloadName(sizeof(PayloadT)) + " (cap=64)",
+                                runStats);
 }
 
 // ============================================================================
@@ -291,66 +347,80 @@ LatencyRow benchPingPongOneWay(const TscCalibration& cal)
 // ============================================================================
 
 template <typename PayloadT>
-ThroughputResult benchConcurrentThroughput(uint32_t capacity, const TscCalibration& cal)
+ThroughputResult benchConcurrentThroughput(uint32_t capacity,
+                                           std::size_t numRuns,
+                                           const TscCalibration& cal)
 {
-    constexpr std::size_t kTrials = 5;
     constexpr uint64_t kWarmupItems = 4096;
     constexpr uint64_t kItems = concurrentTransferCount<PayloadT>();
     const auto [coreA, coreB] = pick_distinct_cores();
 
-    const uint64_t medianCycles = medianCycleTrials(kTrials, [&]() {
-        SPSCQueue<PayloadT> queue(capacity);
-        alignas(64) std::atomic<bool> consumerReady{false};
-        alignas(64) std::atomic<bool> warmupDone{false};
-        alignas(64) std::atomic<bool> consumerWaitingForStream{false};
-        alignas(64) std::atomic<bool> streamDone{false};
-        alignas(64) uint64_t endTsc{0};
+    SPSCQueue<PayloadT> queue(capacity);
+    std::vector<uint64_t> runCycles;
+    runCycles.reserve(numRuns);
 
-        std::thread consumer([&]() {
-            pin_current_thread(coreB);
-            consumerReady.store(true, std::memory_order_release);
+    alignas(64) std::atomic<bool> consumerReady{false};
+    alignas(64) std::atomic<uint64_t> runRequest{0};
+    alignas(64) std::atomic<uint64_t> consumerPrepared{0};
+    alignas(64) std::atomic<uint64_t> runDone{0};
+    alignas(64) uint64_t endTsc{0};
 
-            PayloadT item{};
-            for (uint64_t i = 0; i < kWarmupItems; ++i)
+    std::thread consumer([&]() {
+        pin_current_thread(coreB);
+        elevate_benchmark_thread();
+        consumerReady.store(true, std::memory_order_release);
+
+        PayloadT item{};
+        for (uint64_t i = 0; i < kWarmupItems; ++i)
+        {
+            while (!queue.try_pop(item))
             {
-                while ((item = queue.try_pop()).seq == 0)
-                {
-                }
-                do_not_optimize(item);
             }
+            do_not_optimize(item);
+        }
 
-            warmupDone.store(true, std::memory_order_release);
-            consumerWaitingForStream.store(true, std::memory_order_release);
+        for (std::size_t r = 1; r <= numRuns; ++r)
+        {
+            while (runRequest.load(std::memory_order_acquire) != r)
+            {
+            }
+            consumerPrepared.store(r, std::memory_order_release);
 
             for (uint64_t i = 0; i < kItems; ++i)
             {
-                while ((item = queue.try_pop()).seq == 0)
+                while (!queue.try_pop(item))
                 {
                 }
                 do_not_optimize(item);
             }
 
             endTsc = read_tsc_end();
-            streamDone.store(true, std::memory_order_release);
-        });
+            runDone.store(r, std::memory_order_release);
+        }
+    });
 
-        pin_current_thread(coreA);
-        while (!consumerReady.load(std::memory_order_acquire))
-        {
-        }
+    pin_current_thread(coreA);
+    elevate_benchmark_thread();
+    while (!consumerReady.load(std::memory_order_acquire))
+    {
+    }
 
-        PayloadT item{};
-        for (uint64_t i = 1; i <= kWarmupItems; ++i)
-        {
-            item.seq = i;
-            while (!queue.try_push(item))
-            {
-            }
-        }
-        while (!warmupDone.load(std::memory_order_acquire))
+    PayloadT item{};
+    for (uint64_t i = 1; i <= kWarmupItems; ++i)
+    {
+        item.seq = i;
+        while (!queue.try_push(item))
         {
         }
-        while (!consumerWaitingForStream.load(std::memory_order_acquire))
+    }
+    while (!queue.empty())
+    {
+    }
+
+    for (std::size_t r = 1; r <= numRuns; ++r)
+    {
+        runRequest.store(r, std::memory_order_release);
+        while (consumerPrepared.load(std::memory_order_acquire) != r)
         {
         }
 
@@ -362,17 +432,18 @@ ThroughputResult benchConcurrentThroughput(uint32_t capacity, const TscCalibrati
             {
             }
         }
-        while (!streamDone.load(std::memory_order_acquire))
+        while (runDone.load(std::memory_order_acquire) != r)
         {
         }
+        runCycles.push_back(net_cycles(startTsc, endTsc));
+    }
 
-        consumer.join();
-        return net_cycles(startTsc, endTsc);
-    });
+    consumer.join();
 
     const std::string label =
         formatPayloadName(sizeof(PayloadT)) + " / cap=" + std::to_string(capacity);
-    return makeThroughputResult(label, kItems, sizeof(PayloadT), medianCycles, cal);
+    return makeThroughputResultFromRuns(
+        label, kItems, sizeof(PayloadT), runCycles, cal);
 }
 
 // ============================================================================
@@ -380,53 +451,66 @@ ThroughputResult benchConcurrentThroughput(uint32_t capacity, const TscCalibrati
 // ============================================================================
 
 template <typename PayloadT>
-ThroughputResult benchSingleThreadThroughput(uint32_t capacity, const TscCalibration& cal)
+ThroughputResult benchSingleThreadThroughput(uint32_t capacity,
+                                             std::size_t numRuns,
+                                             const TscCalibration& cal)
 {
-    constexpr std::size_t kTrials = 5;
     constexpr uint64_t kTargetItems = singleThreadThroughputItems<PayloadT>();
     const uint64_t batches = std::max<uint64_t>(1, (kTargetItems + capacity - 1) / capacity);
     const uint64_t totalItems = batches * capacity;
 
     SPSCQueue<PayloadT> queue(capacity);
     PayloadT item{};
+    PayloadT out{};
 
     const uint32_t warmCount = std::min<uint32_t>(capacity, 4096U);
     for (uint32_t i = 1; i <= warmCount; ++i)
     {
         item.seq = i;
-        do_not_optimize(queue.try_push(item));
+        const bool pushed = queue.try_push(item);
+        do_not_optimize(pushed);
     }
     for (uint32_t i = 0; i < warmCount; ++i)
     {
-        do_not_optimize(queue.try_pop());
+        const bool popped = queue.try_pop(out);
+        do_not_optimize(popped);
+        do_not_optimize(out);
     }
 
-    const uint64_t medianCycles = medianCycleTrials(kTrials, [&]() {
+    std::vector<uint64_t> runCycles;
+    runCycles.reserve(numRuns);
+    for (std::size_t r = 0; r < numRuns; ++r)
+    {
         const uint64_t t0 = read_tsc_start();
         for (uint64_t b = 0; b < batches; ++b)
         {
             for (uint32_t i = 1; i <= capacity; ++i)
             {
                 item.seq = i;
-                do_not_optimize(queue.try_push(item));
+                const bool pushed = queue.try_push(item);
+                do_not_optimize(pushed);
             }
             for (uint32_t i = 0; i < capacity; ++i)
             {
-                do_not_optimize(queue.try_pop());
+                const bool popped = queue.try_pop(out);
+                do_not_optimize(popped);
+                do_not_optimize(out);
             }
         }
         const uint64_t t1 = read_tsc_end();
-        return net_cycles(t0, t1, cal.timer_overhead_cycles);
-    });
+        runCycles.push_back(net_cycles(t0, t1, cal.timer_overhead_cycles));
+    }
 
     const std::string label =
         formatPayloadName(sizeof(PayloadT)) + " / cap=" + std::to_string(capacity);
-    return makeThroughputResult(label, totalItems, sizeof(PayloadT), medianCycles, cal);
+    return makeThroughputResultFromRuns(
+        label, totalItems, sizeof(PayloadT), runCycles, cal);
 }
 
 template <typename PayloadT>
 std::pair<LatencyRow, LatencyRow> benchSingleThreadIsolatedLatency(
     uint32_t capacity,
+    std::size_t numRuns,
     const TscCalibration& cal)
 {
     const std::size_t targetSamples = latencySampleCount<PayloadT>();
@@ -446,59 +530,80 @@ std::pair<LatencyRow, LatencyRow> benchSingleThreadIsolatedLatency(
     allPop.reserve(totalSamples);
 
     PayloadT item{};
+    PayloadT out{};
     auto warmupQueue = [&]() {
         const uint32_t warmCount = std::min<uint32_t>(capacity, 1024U);
         for (uint32_t i = 1; i <= warmCount; ++i)
         {
             item.seq = i;
-            do_not_optimize(queue.try_push(item));
+            const bool pushed = queue.try_push(item);
+            do_not_optimize(pushed);
         }
         for (uint32_t i = 0; i < warmCount; ++i)
         {
-            do_not_optimize(queue.try_pop());
+            const bool popped = queue.try_pop(out);
+            do_not_optimize(popped);
+            do_not_optimize(out);
         }
     };
 
+    std::vector<LatencyStats> pushRunStats;
+    std::vector<LatencyStats> popRunStats;
+    pushRunStats.reserve(numRuns);
+    popRunStats.reserve(numRuns);
+
     warmupQueue();
 
-    for (std::size_t r = 0; r < numRounds; ++r)
+    for (std::size_t run = 0; run < numRuns; ++run)
     {
-        std::size_t base = 0;
-        for (std::size_t b = 0; b < batchesPerRound; ++b)
+        allPush.clear();
+        allPop.clear();
+
+        for (std::size_t r = 0; r < numRounds; ++r)
         {
-            for (uint32_t i = 0; i < capacity; ++i)
+            std::size_t base = 0;
+            for (std::size_t b = 0; b < batchesPerRound; ++b)
             {
-                item.seq = i + 1;
-                const uint64_t t0 = read_tsc_start();
-                do_not_optimize(queue.try_push(item));
-                const uint64_t t1 = read_tsc_end();
-                roundPush[base + i] =
-                    static_cast<uint32_t>(net_cycles(t0, t1, cal.timer_overhead_cycles));
+                for (uint32_t i = 0; i < capacity; ++i)
+                {
+                    item.seq = i + 1;
+                    const uint64_t t0 = read_tsc_start();
+                    const bool pushed = queue.try_push(item);
+                    do_not_optimize(pushed);
+                    const uint64_t t1 = read_tsc_end();
+                    roundPush[base + i] = static_cast<uint32_t>(
+                        net_cycles(t0, t1, cal.timer_overhead_cycles));
+                }
+                for (uint32_t i = 0; i < capacity; ++i)
+                {
+                    const uint64_t t0 = read_tsc_start();
+                    const bool popped = queue.try_pop(out);
+                    do_not_optimize(popped);
+                    do_not_optimize(out);
+                    const uint64_t t1 = read_tsc_end();
+                    roundPop[base + i] = static_cast<uint32_t>(
+                        net_cycles(t0, t1, cal.timer_overhead_cycles));
+                }
+                base += capacity;
             }
-            for (uint32_t i = 0; i < capacity; ++i)
+
+            allPush.insert(allPush.end(), roundPush.begin(), roundPush.end());
+            allPop.insert(allPop.end(), roundPop.begin(), roundPop.end());
+            if (r + 1 < numRounds)
             {
-                const uint64_t t0 = read_tsc_start();
-                do_not_optimize(queue.try_pop());
-                const uint64_t t1 = read_tsc_end();
-                roundPop[base + i] =
-                    static_cast<uint32_t>(net_cycles(t0, t1, cal.timer_overhead_cycles));
+                warmupQueue();
             }
-            base += capacity;
         }
 
-        allPush.insert(allPush.end(), roundPush.begin(), roundPush.end());
-        allPop.insert(allPop.end(), roundPop.begin(), roundPop.end());
-        if (r + 1 < numRounds)
-        {
-            warmupQueue();
-        }
+        pushRunStats.push_back(compute_latency_stats(allPush, cal.ns_per_cycle));
+        popRunStats.push_back(compute_latency_stats(allPop, cal.ns_per_cycle));
     }
 
     const std::string tag =
         formatPayloadName(sizeof(PayloadT)) + " / cap=" + std::to_string(capacity);
     return {
-        {"push " + tag, compute_latency_stats(allPush, cal.ns_per_cycle)},
-        {"pop  " + tag, compute_latency_stats(allPop, cal.ns_per_cycle)},
+        aggregateLatencyRuns("push " + tag, pushRunStats),
+        aggregateLatencyRuns("pop  " + tag, popRunStats),
     };
 }
 
@@ -507,7 +612,8 @@ std::pair<LatencyRow, LatencyRow> benchSingleThreadIsolatedLatency(
 // ============================================================================
 
 template <typename PayloadT>
-void benchBoundaryBehavior(const TscCalibration& cal,
+void benchBoundaryBehavior(std::size_t numRuns,
+                           const TscCalibration& cal,
                            std::vector<ThroughputResult>& tpRows,
                            std::vector<LatencyRow>& latRows)
 {
@@ -523,47 +629,58 @@ void benchBoundaryBehavior(const TscCalibration& cal,
     }
 
     SPSCQueue<PayloadT> emptyQueue(64);
+    PayloadT out{};
     const std::string pName = formatPayloadName(sizeof(PayloadT));
 
-    // Throughput: failed try_push on full (median of 5 trials)
+    // Throughput: failed try_push on full
     {
         for (int i = 0; i < 4096; ++i)
         {
-            do_not_optimize(fullQueue.try_push(item));
+            const bool pushed = fullQueue.try_push(item);
+            do_not_optimize(pushed);
         }
-        const uint64_t medianCycles = medianCycleTrials(5, [&]() {
+        std::vector<uint64_t> runCycles;
+        runCycles.reserve(numRuns);
+        for (std::size_t r = 0; r < numRuns; ++r)
+        {
             const uint64_t t0 = read_tsc_start();
             for (uint64_t i = 0; i < kThroughputOps; ++i)
             {
-                do_not_optimize(fullQueue.try_push(item));
+                const bool pushed = fullQueue.try_push(item);
+                do_not_optimize(pushed);
             }
             const uint64_t t1 = read_tsc_end();
-            return net_cycles(t0, t1, cal.timer_overhead_cycles);
-        });
-        tpRows.push_back(makeThroughputResult(
-            "full_push " + pName, kThroughputOps, sizeof(PayloadT), medianCycles, cal));
+            runCycles.push_back(net_cycles(t0, t1, cal.timer_overhead_cycles));
+        }
+        tpRows.push_back(makeThroughputResultFromRuns(
+            "full_push " + pName, kThroughputOps, sizeof(PayloadT), runCycles, cal));
     }
 
-    // Throughput: failed try_pop on empty (median of 5 trials)
+    // Throughput: failed try_pop on empty
     {
         for (int i = 0; i < 4096; ++i)
         {
-            do_not_optimize(emptyQueue.try_pop());
+            const bool popped = emptyQueue.try_pop(out);
+            do_not_optimize(popped);
         }
-        const uint64_t medianCycles = medianCycleTrials(5, [&]() {
+        std::vector<uint64_t> runCycles;
+        runCycles.reserve(numRuns);
+        for (std::size_t r = 0; r < numRuns; ++r)
+        {
             const uint64_t t0 = read_tsc_start();
             for (uint64_t i = 0; i < kThroughputOps; ++i)
             {
-                do_not_optimize(emptyQueue.try_pop());
+                const bool popped = emptyQueue.try_pop(out);
+                do_not_optimize(popped);
             }
             const uint64_t t1 = read_tsc_end();
-            return net_cycles(t0, t1, cal.timer_overhead_cycles);
-        });
-        tpRows.push_back(makeThroughputResult(
-            "empty_pop " + pName, kThroughputOps, sizeof(PayloadT), medianCycles, cal));
+            runCycles.push_back(net_cycles(t0, t1, cal.timer_overhead_cycles));
+        }
+        tpRows.push_back(makeThroughputResultFromRuns(
+            "empty_pop " + pName, kThroughputOps, sizeof(PayloadT), runCycles, cal));
     }
 
-    // Isolated per-op latency of failed push & pop
+    // Isolated per-op latency across numRuns runs
     std::vector<uint32_t> roundFullPush(kRoundSamples, 0);
     std::vector<uint32_t> roundEmptyPop(kRoundSamples, 0);
     std::vector<uint32_t> allFullPush;
@@ -571,82 +688,108 @@ void benchBoundaryBehavior(const TscCalibration& cal,
     allFullPush.reserve(kRoundSamples * kRounds);
     allEmptyPop.reserve(kRoundSamples * kRounds);
 
-    for (std::size_t r = 0; r < kRounds; ++r)
+    std::vector<LatencyStats> fullPushRuns;
+    std::vector<LatencyStats> emptyPopRuns;
+    fullPushRuns.reserve(numRuns);
+    emptyPopRuns.reserve(numRuns);
+
+    for (std::size_t run = 0; run < numRuns; ++run)
     {
-        for (std::size_t i = 0; i < kRoundSamples; ++i)
+        allFullPush.clear();
+        allEmptyPop.clear();
+
+        for (std::size_t r = 0; r < kRounds; ++r)
         {
-            const uint64_t t0 = read_tsc_start();
-            do_not_optimize(fullQueue.try_push(item));
-            const uint64_t t1 = read_tsc_end();
-            roundFullPush[i] =
-                static_cast<uint32_t>(net_cycles(t0, t1, cal.timer_overhead_cycles));
+            for (std::size_t i = 0; i < kRoundSamples; ++i)
+            {
+                const uint64_t t0 = read_tsc_start();
+                const bool pushed = fullQueue.try_push(item);
+                do_not_optimize(pushed);
+                const uint64_t t1 = read_tsc_end();
+                roundFullPush[i] =
+                    static_cast<uint32_t>(net_cycles(t0, t1, cal.timer_overhead_cycles));
+            }
+            for (std::size_t i = 0; i < kRoundSamples; ++i)
+            {
+                const uint64_t t0 = read_tsc_start();
+                const bool popped = emptyQueue.try_pop(out);
+                do_not_optimize(popped);
+                const uint64_t t1 = read_tsc_end();
+                roundEmptyPop[i] =
+                    static_cast<uint32_t>(net_cycles(t0, t1, cal.timer_overhead_cycles));
+            }
+            allFullPush.insert(allFullPush.end(), roundFullPush.begin(), roundFullPush.end());
+            allEmptyPop.insert(allEmptyPop.end(), roundEmptyPop.begin(), roundEmptyPop.end());
         }
-        for (std::size_t i = 0; i < kRoundSamples; ++i)
-        {
-            const uint64_t t0 = read_tsc_start();
-            do_not_optimize(emptyQueue.try_pop());
-            const uint64_t t1 = read_tsc_end();
-            roundEmptyPop[i] =
-                static_cast<uint32_t>(net_cycles(t0, t1, cal.timer_overhead_cycles));
-        }
-        allFullPush.insert(allFullPush.end(), roundFullPush.begin(), roundFullPush.end());
-        allEmptyPop.insert(allEmptyPop.end(), roundEmptyPop.begin(), roundEmptyPop.end());
+
+        fullPushRuns.push_back(compute_latency_stats(allFullPush, cal.ns_per_cycle));
+        emptyPopRuns.push_back(compute_latency_stats(allEmptyPop, cal.ns_per_cycle));
     }
 
-    latRows.push_back({"full_push " + pName, compute_latency_stats(allFullPush, cal.ns_per_cycle)});
-    latRows.push_back({"empty_pop " + pName, compute_latency_stats(allEmptyPop, cal.ns_per_cycle)});
+    latRows.push_back(aggregateLatencyRuns("full_push " + pName, fullPushRuns));
+    latRows.push_back(aggregateLatencyRuns("empty_pop " + pName, emptyPopRuns));
 }
 
-LatencyRow benchEmptySpinContention(const TscCalibration& cal)
+LatencyRow benchEmptySpinContention(std::size_t numRuns, const TscCalibration& cal)
 {
     const auto [coreA, coreB] = pick_distinct_cores();
     constexpr std::size_t kSamples = 10000;
 
     SPSCQueue<Payload<64>> queue(64);
     std::vector<uint32_t> pushCycles(kSamples, 0);
+    std::vector<LatencyStats> runStats;
+    runStats.reserve(numRuns);
+
     alignas(64) std::atomic<bool> consumerReady{false};
     alignas(64) std::atomic<bool> stop{false};
 
     std::thread spinningConsumer([&]() {
         pin_current_thread(coreB);
+        elevate_benchmark_thread();
         consumerReady.store(true, std::memory_order_release);
 
+        Payload<64> popped{};
         while (!stop.load(std::memory_order_relaxed))
         {
-            do_not_optimize(queue.try_pop());
+            if (queue.try_pop(popped))
+            {
+                do_not_optimize(popped);
+            }
         }
     });
 
     pin_current_thread(coreA);
+    elevate_benchmark_thread();
     while (!consumerReady.load(std::memory_order_acquire))
     {
     }
 
     Payload<64> item{};
-    for (std::size_t i = 0; i < kSamples; ++i)
+    for (std::size_t run = 0; run < numRuns; ++run)
     {
-        const uint64_t gapStart = read_tsc_start();
-        while (read_tsc_end() - gapStart < 2000)
+        for (std::size_t i = 0; i < kSamples; ++i)
         {
-        }
+            const uint64_t gapStart = read_tsc_start();
+            while (read_tsc_end() - gapStart < 2000)
+            {
+            }
 
-        item.seq = i + 1;
-        const uint64_t t0 = read_tsc_start();
-        while (!queue.try_push(item))
-        {
+            item.seq = i + 1;
+            const uint64_t t0 = read_tsc_start();
+            while (!queue.try_push(item))
+            {
+            }
+            const uint64_t t1 = read_tsc_end();
+            pushCycles[i] =
+                static_cast<uint32_t>(net_cycles(t0, t1, cal.timer_overhead_cycles));
         }
-        const uint64_t t1 = read_tsc_end();
-        pushCycles[i] =
-            static_cast<uint32_t>(net_cycles(t0, t1, cal.timer_overhead_cycles));
+        runStats.push_back(compute_latency_stats(pushCycles, cal.ns_per_cycle));
     }
 
     stop.store(true, std::memory_order_release);
     spinningConsumer.join();
 
-    return {
-        "prod_push vs empty_spin (64B)",
-        compute_latency_stats(pushCycles, cal.ns_per_cycle),
-    };
+    return aggregateLatencyRuns("prod_push vs empty_spin (64B)", runStats);
 }
 
 template <typename Fn>
@@ -668,11 +811,29 @@ bool shouldRun(const std::string& filter, const std::string& name)
 
 int main(int argc, char** argv)
 {
-    const std::string filter = (argc > 1) ? argv[1] : "";
-    const TscCalibration& cal = get_tsc_calibration();
-    const auto [coreA, coreB] = pick_distinct_cores();
+    std::string filter;
+    std::size_t numRuns = 5;
+    for (int i = 1; i < argc; ++i)
+    {
+        const std::string arg = argv[i];
+        if (arg.rfind("--runs=", 0) == 0)
+        {
+            const unsigned long parsed = std::stoul(arg.substr(7));
+            numRuns = std::max<std::size_t>(1, parsed);
+        }
+        else
+        {
+            filter = arg;
+        }
+    }
 
-    std::cout << "SPSCQueue Standalone Benchmark Suite\n"
+    const auto [coreA, coreB] = pick_distinct_cores();
+    pin_current_thread(coreA);
+    elevate_benchmark_thread();
+
+    const TscCalibration& cal = get_tsc_calibration();
+
+    std::cout << "SPSCQueue Standalone Benchmark Suite (runs=" << numRuns << ")\n"
               << "TSC Calibration: " << std::fixed << std::setprecision(4)
               << cal.ns_per_cycle << " ns/cycle (" << std::setprecision(2)
               << (1.0 / cal.ns_per_cycle) << " GHz), timer overhead="
@@ -681,42 +842,46 @@ int main(int argc, char** argv)
 
     if (shouldRun(filter, "pingpong"))
     {
-        printSectionHeader("1. Ping-Pong One-Way Latency (RTT / 2)");
+        printSectionHeader("1. Ping-Pong One-Way Latency (RTT / 2, median of " +
+                           std::to_string(numRuns) + " runs)");
         std::vector<LatencyRow> rows;
         forEachPayload([&]<typename PayloadT>() {
-            rows.push_back(benchPingPongOneWay<PayloadT>(cal));
+            rows.push_back(benchPingPongOneWay<PayloadT>(numRuns, cal));
         });
         printLatencyTable(rows);
     }
 
     if (shouldRun(filter, "concurrent"))
     {
-        printSectionHeader("2. Sustained Peak Concurrent Throughput");
+        printSectionHeader("2. Sustained Peak Concurrent Throughput (median of " +
+                           std::to_string(numRuns) + " runs)");
         std::vector<ThroughputResult> rows;
         forEachPayload([&]<typename PayloadT>() {
-            rows.push_back(benchConcurrentThroughput<PayloadT>(64, cal));
-            rows.push_back(benchConcurrentThroughput<PayloadT>(65536, cal));
+            rows.push_back(benchConcurrentThroughput<PayloadT>(64, numRuns, cal));
+            rows.push_back(benchConcurrentThroughput<PayloadT>(65536, numRuns, cal));
         });
         printThroughputTable(rows, /*showBandwidth=*/true);
     }
 
     if (shouldRun(filter, "single"))
     {
-        printSectionHeader("3a. Uncontended Single-Thread Throughput");
+        printSectionHeader("3a. Uncontended Single-Thread Throughput (median of " +
+                           std::to_string(numRuns) + " runs)");
         std::vector<ThroughputResult> tpRows;
         forEachPayload([&]<typename PayloadT>() {
-            tpRows.push_back(benchSingleThreadThroughput<PayloadT>(64, cal));
-            tpRows.push_back(benchSingleThreadThroughput<PayloadT>(65536, cal));
+            tpRows.push_back(benchSingleThreadThroughput<PayloadT>(64, numRuns, cal));
+            tpRows.push_back(benchSingleThreadThroughput<PayloadT>(65536, numRuns, cal));
         });
         printThroughputTable(tpRows, /*showBandwidth=*/true);
 
-        printSectionHeader("3b. Uncontended Single-Thread Isolated Op Latency");
+        printSectionHeader("3b. Uncontended Single-Thread Isolated Op Latency (median of " +
+                           std::to_string(numRuns) + " runs)");
         std::vector<LatencyRow> latRows;
         forEachPayload([&]<typename PayloadT>() {
-            auto pair64 = benchSingleThreadIsolatedLatency<PayloadT>(64, cal);
+            auto pair64 = benchSingleThreadIsolatedLatency<PayloadT>(64, numRuns, cal);
             latRows.push_back(pair64.first);
             latRows.push_back(pair64.second);
-            auto pair65k = benchSingleThreadIsolatedLatency<PayloadT>(65536, cal);
+            auto pair65k = benchSingleThreadIsolatedLatency<PayloadT>(65536, numRuns, cal);
             latRows.push_back(pair65k.first);
             latRows.push_back(pair65k.second);
         });
@@ -725,16 +890,18 @@ int main(int argc, char** argv)
 
     if (shouldRun(filter, "boundary"))
     {
-        printSectionHeader("4a. Empty / Full Boundary Throughput");
+        printSectionHeader("4a. Empty / Full Boundary Throughput (median of " +
+                           std::to_string(numRuns) + " runs)");
         std::vector<ThroughputResult> tpRows;
         std::vector<LatencyRow> latRows;
         forEachPayload([&]<typename PayloadT>() {
-            benchBoundaryBehavior<PayloadT>(cal, tpRows, latRows);
+            benchBoundaryBehavior<PayloadT>(numRuns, cal, tpRows, latRows);
         });
         printThroughputTable(tpRows, /*showBandwidth=*/false);
 
-        printSectionHeader("4b. Empty / Full Boundary Latency & Empty-Spin Contention");
-        latRows.push_back(benchEmptySpinContention(cal));
+        printSectionHeader("4b. Empty / Full Boundary Latency & Empty-Spin Contention (median of " +
+                           std::to_string(numRuns) + " runs)");
+        latRows.push_back(benchEmptySpinContention(numRuns, cal));
         printLatencyTable(latRows);
     }
 

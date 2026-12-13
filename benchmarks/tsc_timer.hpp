@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -99,7 +100,7 @@ inline const TscCalibration& get_tsc_calibration()
 
         const auto wallStart = Clock::now();
         const uint64_t tscStart = read_tsc_start();
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
         const uint64_t tscEnd = read_tsc_end();
         const auto wallEnd = Clock::now();
 
@@ -110,7 +111,19 @@ inline const TscCalibration& get_tsc_calibration()
         const double elapsedCycles =
             (tscEnd > tscStart) ? static_cast<double>(tscEnd - tscStart) : 0.0;
 
-        constexpr std::size_t kOverheadSamples = 10000;
+        // Ramp core out of post-sleep idle P-state before measuring empty timer overhead.
+        const auto rampUntil = Clock::now() + std::chrono::milliseconds(10);
+        uint64_t sink = 0;
+        while (Clock::now() < rampUntil)
+        {
+            sink ^= read_tsc_end();
+        }
+        if (sink == 1)
+        {
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+        }
+
+        constexpr std::size_t kOverheadSamples = 20000;
         std::vector<uint64_t> overheads(kOverheadSamples, 0);
         for (std::size_t i = 0; i < kOverheadSamples; ++i)
         {
@@ -236,6 +249,10 @@ inline bool pin_current_thread(unsigned logical_cpu_index)
 inline std::pair<unsigned, unsigned> pick_distinct_cores()
 {
     const unsigned hw = std::thread::hardware_concurrency();
+    if (hw >= 6)
+    {
+        return {2U, 4U};
+    }
     if (hw >= 4)
     {
         return {0U, 2U};
@@ -245,6 +262,18 @@ inline std::pair<unsigned, unsigned> pick_distinct_cores()
         return {0U, 1U};
     }
     return {0U, 0U};
+}
+
+/**
+ * @brief Best-effort elevation of current thread priority to reduce OS preemption noise.
+ */
+inline bool elevate_benchmark_thread()
+{
+#ifdef _WIN32
+    return SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) != 0;
+#else
+    return false;
+#endif
 }
 
 /**

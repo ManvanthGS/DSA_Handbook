@@ -10,8 +10,8 @@ class SPSCQueue
   private:
     uint32_t capacity;
     std::unique_ptr<T[]> buffer;
-    std::atomic<uint32_t> front{0};
-    std::atomic<uint32_t> rear{0};
+    alignas(64) std::atomic<uint32_t> front{0};
+    alignas(64) std::atomic<uint32_t> rear{0};
 
   public:
     explicit SPSCQueue(uint32_t capacity) : capacity(capacity + 1)
@@ -30,7 +30,7 @@ class SPSCQueue
         return (rear + 1) % capacity == front;
     }
 
-    bool try_push(T val)
+    bool try_push(T& val)
     {
         if (full())
         {
@@ -41,14 +41,14 @@ class SPSCQueue
         return true;
     }
 
-    T try_pop()
+    bool try_pop(T& val)
     {
         if (empty())
         {
-            return {};
+            return false;
         }
-        T val = buffer[front];
+        val = buffer[front];
         front = (front + 1) % capacity;
-        return val;
+        return true;
     }
 };

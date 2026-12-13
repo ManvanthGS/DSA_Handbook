@@ -14,244 +14,14 @@
 #include <string>
 #include <thread>
 
-/**
- * @brief Test that a newly constructed queue is empty and not full.
- */
-TEST(SPSCQueueTest, InitialStateIsEmptyAndNotFull)
-{
-    SPSCQueue<int> queue(4);
-
-    EXPECT_TRUE(queue.empty());
-    EXPECT_FALSE(queue.full());
-}
-
-/**
- * @brief Test that popping from an empty queue returns a default-initialized value.
- */
-TEST(SPSCQueueTest, TryPopOnEmptyReturnsDefaultValue)
-{
-    SPSCQueue<int> intQueue(3);
-    EXPECT_EQ(intQueue.try_pop(), 0);
-    EXPECT_TRUE(intQueue.empty());
-
-    EXPECT_TRUE(intQueue.try_push(0));
-    EXPECT_FALSE(intQueue.empty());
-    EXPECT_EQ(intQueue.try_pop(), 0);
-    EXPECT_TRUE(intQueue.empty());
-
-    SPSCQueue<std::string> strQueue(3);
-    EXPECT_EQ(strQueue.try_pop(), "");
-    EXPECT_TRUE(strQueue.empty());
-}
-
-/**
- * @brief Test pushing and popping a single element updates state properly.
- */
-TEST(SPSCQueueTest, PushAndPopSingleElement)
-{
-    SPSCQueue<int> queue(4);
-
-    EXPECT_TRUE(queue.try_push(42));
-    EXPECT_FALSE(queue.empty());
-    EXPECT_FALSE(queue.full());
-
-    EXPECT_EQ(queue.try_pop(), 42);
-    EXPECT_TRUE(queue.empty());
-    EXPECT_FALSE(queue.full());
-}
-
-/**
- * @brief Test that elements are retrieved in strict FIFO order.
- */
-TEST(SPSCQueueTest, FifoOrdering)
-{
-    SPSCQueue<int> queue(4);
-
-    EXPECT_TRUE(queue.try_push(10));
-    EXPECT_TRUE(queue.try_push(20));
-    EXPECT_TRUE(queue.try_push(30));
-    EXPECT_TRUE(queue.try_push(40));
-    EXPECT_TRUE(queue.full());
-
-    EXPECT_EQ(queue.try_pop(), 10);
-    EXPECT_EQ(queue.try_pop(), 20);
-    EXPECT_EQ(queue.try_pop(), 30);
-    EXPECT_EQ(queue.try_pop(), 40);
-    EXPECT_TRUE(queue.empty());
-    EXPECT_FALSE(queue.full());
-}
-
-/**
- * @brief Test that pushing into a full queue returns false without overwriting data.
- */
-TEST(SPSCQueueTest, TryPushReturnsFalseWhenFull)
-{
-    SPSCQueue<int> queue(3);
-
-    EXPECT_TRUE(queue.try_push(1));
-    EXPECT_TRUE(queue.try_push(2));
-    EXPECT_TRUE(queue.try_push(3));
-    EXPECT_TRUE(queue.full());
-
-    EXPECT_FALSE(queue.try_push(4));
-    EXPECT_TRUE(queue.full());
-
-    EXPECT_EQ(queue.try_pop(), 1);
-    EXPECT_EQ(queue.try_pop(), 2);
-    EXPECT_EQ(queue.try_pop(), 3);
-    EXPECT_TRUE(queue.empty());
-}
-
-/**
- * @brief Test circular buffer wrap-around preserves FIFO ordering and capacity.
- */
-TEST(SPSCQueueTest, WrapAroundPreservesOrder)
-{
-    SPSCQueue<int> queue(4);
-
-    EXPECT_TRUE(queue.try_push(1));
-    EXPECT_TRUE(queue.try_push(2));
-    EXPECT_TRUE(queue.try_push(3));
-
-    EXPECT_EQ(queue.try_pop(), 1);
-    EXPECT_EQ(queue.try_pop(), 2);
-    EXPECT_FALSE(queue.empty());
-    EXPECT_FALSE(queue.full());
-
-    EXPECT_TRUE(queue.try_push(4));
-    EXPECT_TRUE(queue.try_push(5));
-    EXPECT_TRUE(queue.try_push(6));
-    EXPECT_TRUE(queue.full());
-    EXPECT_FALSE(queue.try_push(7));
-
-    EXPECT_EQ(queue.try_pop(), 3);
-    EXPECT_EQ(queue.try_pop(), 4);
-    EXPECT_EQ(queue.try_pop(), 5);
-    EXPECT_EQ(queue.try_pop(), 6);
-    EXPECT_TRUE(queue.empty());
-    EXPECT_FALSE(queue.full());
-}
-
-/**
- * @brief Test repeated fill-and-drain cycles across multiple wrap-arounds.
- */
-TEST(SPSCQueueTest, RepeatedFillAndDrainCycles)
-{
-    constexpr uint32_t kCapacity = 3;
-    SPSCQueue<int> queue(kCapacity);
-
-    for (int cycle = 0; cycle < 5; ++cycle)
-    {
-        int base = cycle * 10;
-        for (uint32_t i = 0; i < kCapacity; ++i)
-        {
-            EXPECT_TRUE(queue.try_push(base + static_cast<int>(i)));
-        }
-        EXPECT_TRUE(queue.full());
-        EXPECT_FALSE(queue.try_push(-1));
-
-        for (uint32_t i = 0; i < kCapacity; ++i)
-        {
-            EXPECT_EQ(queue.try_pop(), base + static_cast<int>(i));
-        }
-        EXPECT_TRUE(queue.empty());
-        EXPECT_FALSE(queue.full());
-    }
-}
-
-/**
- * @brief Test minimum non-zero capacity of 1.
- */
-TEST(SPSCQueueTest, CapacityOneEdgeCase)
-{
-    SPSCQueue<int> queue(1);
-
-    EXPECT_TRUE(queue.empty());
-    EXPECT_FALSE(queue.full());
-
-    EXPECT_TRUE(queue.try_push(99));
-    EXPECT_FALSE(queue.empty());
-    EXPECT_TRUE(queue.full());
-    EXPECT_FALSE(queue.try_push(100));
-
-    EXPECT_EQ(queue.try_pop(), 99);
-    EXPECT_TRUE(queue.empty());
-    EXPECT_FALSE(queue.full());
-
-    EXPECT_TRUE(queue.try_push(200));
-    EXPECT_EQ(queue.try_pop(), 200);
-    EXPECT_TRUE(queue.empty());
-}
-
-/**
- * @brief Test zero-capacity queue rejects pushes and pops default value.
- */
-TEST(SPSCQueueTest, ZeroCapacityAlwaysFullAndEmpty)
-{
-    SPSCQueue<int> queue(0);
-
-    EXPECT_TRUE(queue.empty());
-    EXPECT_TRUE(queue.full());
-    EXPECT_FALSE(queue.try_push(1));
-    EXPECT_EQ(queue.try_pop(), 0);
-}
-
-/**
- * @brief Test queue behavior with non-primitive types such as std::string.
- */
-TEST(SPSCQueueTest, SupportsNonPrimitiveTypes)
-{
-    SPSCQueue<std::string> queue(2);
-
-    EXPECT_TRUE(queue.try_push("alpha"));
-    EXPECT_TRUE(queue.try_push("beta"));
-    EXPECT_FALSE(queue.try_push("gamma"));
-
-    EXPECT_EQ(queue.try_pop(), "alpha");
-    EXPECT_TRUE(queue.try_push("delta"));
-
-    EXPECT_EQ(queue.try_pop(), "beta");
-    EXPECT_EQ(queue.try_pop(), "delta");
-    EXPECT_TRUE(queue.empty());
-    EXPECT_EQ(queue.try_pop(), "");
-}
-
-/**
- * @brief Test sliding-window pop/push at full capacity across every buffer index.
- */
-TEST(SPSCQueueTest, SlidingWindowFullBoundaryWrapAround)
-{
-    constexpr uint32_t kCapacity = 4;
-    SPSCQueue<int> queue(kCapacity);
-
-    for (int i = 0; i < static_cast<int>(kCapacity); ++i)
-    {
-        EXPECT_TRUE(queue.try_push(i));
-    }
-    EXPECT_TRUE(queue.full());
-    EXPECT_FALSE(queue.try_push(-1));
-
-    // Pop one and push one repeatedly so front and rear wrap around through every slot
-    // while staying at the full boundary.
-    for (int i = static_cast<int>(kCapacity); i < 20; ++i)
-    {
-        EXPECT_EQ(queue.try_pop(), i - static_cast<int>(kCapacity));
-        EXPECT_FALSE(queue.full());
-        EXPECT_TRUE(queue.try_push(i));
-        EXPECT_TRUE(queue.full());
-        EXPECT_FALSE(queue.try_push(-1));
-    }
-
-    for (int i = 20 - static_cast<int>(kCapacity); i < 20; ++i)
-    {
-        EXPECT_EQ(queue.try_pop(), i);
-    }
-    EXPECT_TRUE(queue.empty());
-    EXPECT_FALSE(queue.full());
-}
-
 namespace
 {
+
+template <typename T>
+bool pushValue(SPSCQueue<T>& queue, T val)
+{
+    return queue.try_push(val);
+}
 
 struct TestPayload
 {
@@ -332,10 +102,10 @@ void runConcurrentTransferTest(uint32_t capacity,
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
 
+        TestPayload item{};
         while (consumedCount < itemCount)
         {
-            TestPayload item = queue.try_pop();
-            if (item.seq == 0)
+            if (!queue.try_pop(item))
             {
                 if (!tightSpin)
                 {
@@ -380,6 +150,280 @@ void runConcurrentTransferTest(uint32_t capacity,
 }
 
 } // namespace
+
+/**
+ * @brief Test that a newly constructed queue is empty and not full.
+ */
+TEST(SPSCQueueTest, InitialStateIsEmptyAndNotFull)
+{
+    SPSCQueue<int> queue(4);
+
+    EXPECT_TRUE(queue.empty());
+    EXPECT_FALSE(queue.full());
+}
+
+/**
+ * @brief Test that popping from an empty queue returns false without modifying output.
+ */
+TEST(SPSCQueueTest, TryPopOnEmptyReturnsFalseWithoutModifyingOut)
+{
+    SPSCQueue<int> intQueue(3);
+    int intOut = 777;
+    EXPECT_FALSE(intQueue.try_pop(intOut));
+    EXPECT_EQ(intOut, 777);
+    EXPECT_TRUE(intQueue.empty());
+
+    EXPECT_TRUE(pushValue(intQueue, 0));
+    EXPECT_FALSE(intQueue.empty());
+    EXPECT_TRUE(intQueue.try_pop(intOut));
+    EXPECT_EQ(intOut, 0);
+    EXPECT_TRUE(intQueue.empty());
+
+    SPSCQueue<std::string> strQueue(3);
+    std::string strOut = "unchanged";
+    EXPECT_FALSE(strQueue.try_pop(strOut));
+    EXPECT_EQ(strOut, "unchanged");
+    EXPECT_TRUE(strQueue.empty());
+}
+
+/**
+ * @brief Test pushing and popping a single element updates state properly.
+ */
+TEST(SPSCQueueTest, PushAndPopSingleElement)
+{
+    SPSCQueue<int> queue(4);
+    int out = 0;
+
+    EXPECT_TRUE(pushValue(queue, 42));
+    EXPECT_FALSE(queue.empty());
+    EXPECT_FALSE(queue.full());
+
+    EXPECT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 42);
+    EXPECT_TRUE(queue.empty());
+    EXPECT_FALSE(queue.full());
+}
+
+/**
+ * @brief Test that elements are retrieved in strict FIFO order.
+ */
+TEST(SPSCQueueTest, FifoOrdering)
+{
+    SPSCQueue<int> queue(4);
+    int out = 0;
+
+    EXPECT_TRUE(pushValue(queue, 10));
+    EXPECT_TRUE(pushValue(queue, 20));
+    EXPECT_TRUE(pushValue(queue, 30));
+    EXPECT_TRUE(pushValue(queue, 40));
+    EXPECT_TRUE(queue.full());
+
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 10);
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 20);
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 30);
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 40);
+    EXPECT_TRUE(queue.empty());
+    EXPECT_FALSE(queue.full());
+}
+
+/**
+ * @brief Test that pushing into a full queue returns false without overwriting data.
+ */
+TEST(SPSCQueueTest, TryPushReturnsFalseWhenFull)
+{
+    SPSCQueue<int> queue(3);
+    int out = 0;
+
+    EXPECT_TRUE(pushValue(queue, 1));
+    EXPECT_TRUE(pushValue(queue, 2));
+    EXPECT_TRUE(pushValue(queue, 3));
+    EXPECT_TRUE(queue.full());
+
+    EXPECT_FALSE(pushValue(queue, 4));
+    EXPECT_TRUE(queue.full());
+
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 1);
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 2);
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 3);
+    EXPECT_TRUE(queue.empty());
+}
+
+/**
+ * @brief Test circular buffer wrap-around preserves FIFO ordering and capacity.
+ */
+TEST(SPSCQueueTest, WrapAroundPreservesOrder)
+{
+    SPSCQueue<int> queue(4);
+    int out = 0;
+
+    EXPECT_TRUE(pushValue(queue, 1));
+    EXPECT_TRUE(pushValue(queue, 2));
+    EXPECT_TRUE(pushValue(queue, 3));
+
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 1);
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 2);
+    EXPECT_FALSE(queue.empty());
+    EXPECT_FALSE(queue.full());
+
+    EXPECT_TRUE(pushValue(queue, 4));
+    EXPECT_TRUE(pushValue(queue, 5));
+    EXPECT_TRUE(pushValue(queue, 6));
+    EXPECT_TRUE(queue.full());
+    EXPECT_FALSE(pushValue(queue, 7));
+
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 3);
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 4);
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 5);
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 6);
+    EXPECT_TRUE(queue.empty());
+    EXPECT_FALSE(queue.full());
+}
+
+/**
+ * @brief Test repeated fill-and-drain cycles across multiple wrap-arounds.
+ */
+TEST(SPSCQueueTest, RepeatedFillAndDrainCycles)
+{
+    constexpr uint32_t kCapacity = 3;
+    SPSCQueue<int> queue(kCapacity);
+    int out = 0;
+
+    for (int cycle = 0; cycle < 5; ++cycle)
+    {
+        int base = cycle * 10;
+        for (uint32_t i = 0; i < kCapacity; ++i)
+        {
+            EXPECT_TRUE(pushValue(queue, base + static_cast<int>(i)));
+        }
+        EXPECT_TRUE(queue.full());
+        EXPECT_FALSE(pushValue(queue, -1));
+
+        for (uint32_t i = 0; i < kCapacity; ++i)
+        {
+            ASSERT_TRUE(queue.try_pop(out));
+            EXPECT_EQ(out, base + static_cast<int>(i));
+        }
+        EXPECT_TRUE(queue.empty());
+        EXPECT_FALSE(queue.full());
+    }
+}
+
+/**
+ * @brief Test minimum non-zero capacity of 1.
+ */
+TEST(SPSCQueueTest, CapacityOneEdgeCase)
+{
+    SPSCQueue<int> queue(1);
+    int out = 0;
+
+    EXPECT_TRUE(queue.empty());
+    EXPECT_FALSE(queue.full());
+
+    EXPECT_TRUE(pushValue(queue, 99));
+    EXPECT_FALSE(queue.empty());
+    EXPECT_TRUE(queue.full());
+    EXPECT_FALSE(pushValue(queue, 100));
+
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 99);
+    EXPECT_TRUE(queue.empty());
+    EXPECT_FALSE(queue.full());
+
+    EXPECT_TRUE(pushValue(queue, 200));
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 200);
+    EXPECT_TRUE(queue.empty());
+}
+
+/**
+ * @brief Test zero-capacity queue rejects pushes and pops.
+ */
+TEST(SPSCQueueTest, ZeroCapacityAlwaysFullAndEmpty)
+{
+    SPSCQueue<int> queue(0);
+    int out = 55;
+
+    EXPECT_TRUE(queue.empty());
+    EXPECT_TRUE(queue.full());
+    EXPECT_FALSE(pushValue(queue, 1));
+    EXPECT_FALSE(queue.try_pop(out));
+    EXPECT_EQ(out, 55);
+}
+
+/**
+ * @brief Test queue behavior with non-primitive types such as std::string.
+ */
+TEST(SPSCQueueTest, SupportsNonPrimitiveTypes)
+{
+    SPSCQueue<std::string> queue(2);
+    std::string out = "initial";
+
+    EXPECT_TRUE(pushValue<std::string>(queue, "alpha"));
+    EXPECT_TRUE(pushValue<std::string>(queue, "beta"));
+    EXPECT_FALSE(pushValue<std::string>(queue, "gamma"));
+
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, "alpha");
+    EXPECT_TRUE(pushValue<std::string>(queue, "delta"));
+
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, "beta");
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, "delta");
+    EXPECT_TRUE(queue.empty());
+    EXPECT_FALSE(queue.try_pop(out));
+    EXPECT_EQ(out, "delta");
+}
+
+/**
+ * @brief Test sliding-window pop/push at full capacity across every buffer index.
+ */
+TEST(SPSCQueueTest, SlidingWindowFullBoundaryWrapAround)
+{
+    constexpr uint32_t kCapacity = 4;
+    SPSCQueue<int> queue(kCapacity);
+    int out = 0;
+
+    for (int i = 0; i < static_cast<int>(kCapacity); ++i)
+    {
+        EXPECT_TRUE(queue.try_push(i));
+    }
+    EXPECT_TRUE(queue.full());
+    EXPECT_FALSE(pushValue(queue, -1));
+
+    // Pop one and push one repeatedly so front and rear wrap around through every slot
+    // while staying at the full boundary.
+    for (int i = static_cast<int>(kCapacity); i < 20; ++i)
+    {
+        ASSERT_TRUE(queue.try_pop(out));
+        EXPECT_EQ(out, i - static_cast<int>(kCapacity));
+        EXPECT_FALSE(queue.full());
+        EXPECT_TRUE(queue.try_push(i));
+        EXPECT_TRUE(queue.full());
+        EXPECT_FALSE(pushValue(queue, -1));
+    }
+
+    for (int i = 20 - static_cast<int>(kCapacity); i < 20; ++i)
+    {
+        ASSERT_TRUE(queue.try_pop(out));
+        EXPECT_EQ(out, i);
+    }
+    EXPECT_TRUE(queue.empty());
+    EXPECT_FALSE(queue.full());
+}
 
 /**
  * @brief Test concurrent SPSC transfer preserves strict FIFO order and payload integrity.
@@ -460,10 +504,10 @@ TEST(SPSCQueueTest, ConcurrentTransferWithNonTrivialString)
 
     std::thread consumer([&]() {
         uint64_t expectedSeq = 1;
+        std::string item;
         while (consumedCount < kItemCount)
         {
-            std::string item = queue.try_pop();
-            if (item.empty())
+            if (!queue.try_pop(item))
             {
                 continue;
             }
@@ -531,6 +575,7 @@ TEST(SPSCQueueTest, ConcurrentBurstAndDrainWaves)
 
     std::thread consumer([&]() {
         uint64_t expectedSeq = 1;
+        uint64_t val = 0;
         for (uint64_t wave = 1; wave <= kWaves; ++wave)
         {
             while (wavePhase.load() != wave)
@@ -540,8 +585,7 @@ TEST(SPSCQueueTest, ConcurrentBurstAndDrainWaves)
 
             for (uint32_t i = 0; i < kCapacity; ++i)
             {
-                uint64_t val = 0;
-                while ((val = queue.try_pop()) == 0)
+                while (!queue.try_pop(val))
                 {
                 }
                 if (val != expectedSeq)
