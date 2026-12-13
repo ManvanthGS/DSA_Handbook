@@ -32,6 +32,7 @@ Together, the 4 scenarios and 2 parameter sweeps cover every operating regime of
 | **0 (Baseline)** | `seq_cst` atomics, `% capacity`, shared cache line, by-value `T` | `115.89 ns` | `9.82 M/s` (`101.86 ns`) | `7.05 M/s` (`141.78 ns`) | `77.26 ns` / `114.59 ns` | `65.95 ns` / `66.53 ns` |
 | **1** | `alignas(64)` on `front`/`rear`, `try_push(T&)`, `bool try_pop(T&)` | `149.74 ns` (`+29.2%`) | `12.82 M/s` (`78.01 ns`, `+30.5%`) | `12.32 M/s` (`81.16 ns`, `+74.8%`) | `68.58 ns` / `104.17 ns` | `2.44 ns` (`27.0×`) / `1.07 ns` (`62.2×`) |
 | **2** | `relaxed`/`acquire`/`release`, cached peer indices, `const T&`/`T&&` (`std::move`), `const noexcept` `empty`/`full` | `105.48 ns` (`-29.6%` vs It1) | `126.10 M/s` (`7.93 ns`, **9.8×** vs It1) | `42.80 M/s` (`23.36 ns`, **3.5×** vs It1) | `32.12 ns` / `90.29 ns` | `2.14 ns` / `0.82 ns` |
+| **3** | Monotonic `uint32_t` indices, power-of-2 `& mask_`, unified `push_impl` | `127.18 ns` (`+20.6%` vs It2) | `501.14 M/s` (`2.00 ns`, **4.0×** vs It2) | `58.84 M/s` (`16.99 ns`, **+37.5%** vs It2) | `24.31 ns` / `58.16 ns` | `1.14 ns` / `0.57 ns` |
 
 ---
 
@@ -400,6 +401,135 @@ Together, the 4 scenarios and 2 parameter sweeps cover every operating regime of
 | :--- | :--- |
 | **`8B` `3b` floor (`7.81 ns`) and `4b` `full_push` (`7.81 ns`) still 4–9× higher than `empty_pop` (`0.87 ns`):** | **Runtime integer modulo `% capacity_`** (`DIV` instruction) runs on every `try_push` (`(r + 1) % capacity_`) and every `try_pop` update, whereas `empty_pop` exits early before `% capacity_`. |
 | **Multi-run `3a` `spread` spikes on `64B–4KB` (`160%–674%`) over 50 runs:** | Over 50 consecutive iterations (`~45–84s` total runtime), CPU thermal/Turbo throttling and OS page-migration on `16–256 MiB` (`cap=65536`) rings cause occasional slow batches that widen `(max - min) / median`. |
+
+---
+
+## Iteration 3 — Monotonic Indices, Power-of-2 Bitmasking & Unified `push_impl` (Median of 50 Runs)
+
+**Changes applied vs Iteration 2:**
+- Replaced `(r + 1) % capacity_` / `(f + 1) % capacity_` runtime modulo `DIV` with free-running monotonic `uint32_t` indices (`rear_`, `front_`), `std::bit_ceil` power-of-2 allocation (`mask_ = alloc - 1`), `& mask_` indexing, and `(r - f) == capacity_` full check (preserving exact user capacities including `0` and `1` with zero sentinel slot waste).
+- Unified `try_push(T&&)` and `try_push(const T&)` via a private `push_impl(U&&)` forwarding helper.
+- *Timer note:* `timer overhead=32 cycles` (`0.4341 ns/cycle`); sub-`~1 ns` isolated ops (`3b` `pop 8B`, `4b` `full_push` / `empty_pop`) reach the timer quantization floor (`0.00 ns` `p50`, `0.87 ns` `p99`).
+
+> [!NOTE]
+> **Power-of-2 & `capacity <= 2^31` invariants:**
+> - **Power-of-2 physical buffer:** `idx & mask_` equals `idx % alloc` *only* when the physical buffer size (`alloc = mask_ + 1`) is a power of 2—and `alloc` must also divide $2^{32}$ evenly so `idx % alloc` stays continuous when `uint32_t` wraps from `UINT32_MAX` to `0`. `std::bit_ceil` satisfies this automatically even when user-requested `capacity` is not a power of 2 (e.g., `5 -> 8`).
+> - **`capacity <= 2^31` bound:** On `uint32_t`, `capacity == 2^31` (`1u << 31`) works cleanly (`std::bit_ceil(2^31) = 2^31`, `mask_ + 1 = 2^31`, and `0 <= r - f <= 2^31 < 2^32`). For `capacity >= 2^31 + 1`, rounding up requires `2^32`, which exceeds `UINT32_MAX` (`2^32 - 1`)—making C++20 `std::bit_ceil` undefined behavior and causing `mask_ + 1` to wrap to `0`.
+
+### 1. Ping-Pong One-Way Latency (`RTT / 2`, `cap=64`)
+
+| Payload | `mean (ns)` | `p50 (ns)` | `p99 (ns)` | `p99.9 (ns)` | `max (ns)` | `p50 spread` | Δ `p50` vs It2 | Δ `p50` vs Base |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `8B` | 120.59 | 114.16 | 164.94 | 694.93 | 19612.08 | 26.24% | +26.1% | -11.4% |
+| `64B` | 132.78 | 127.18 | 181.87 | 685.39 | 12612.88 | 38.91% | +20.6% | +9.7% |
+| `256B` | 146.28 | 140.64 | 182.74 | 371.58 | 11585.03 | 36.11% | +5.9% | -9.5% |
+| `1KB` | 259.77 | 255.23 | 302.54 | 827.77 | 8840.91 | 28.91% | -2.2% | -17.3% |
+| `4KB` | 774.64 | 720.97 | 915.43 | 5556.78 | 14890.39 | 29.62% | +10.7% | -6.1% |
+
+### 2. Sustained Peak Concurrent Throughput
+
+| Case | `ns/op` | `M ops/s` | Bandwidth | `spread` | Speedup vs It2 | Speedup vs Base |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `8B / cap=64` | 15.69 | 63.75 | 486.34 MiB/s | 74.72% | -21.8% | 6.8× |
+| `8B / cap=65536` | 2.00 | 501.14 | 3.73 GiB/s | 59.33% | **4.0×** | **51.0×** |
+| `64B / cap=64` | 48.46 | 20.64 | 1.23 GiB/s | 66.26% | +0.7% | 2.4× |
+| `64B / cap=65536` | 16.99 | 58.84 | 3.51 GiB/s | 210.59% | **+37.5%** | **8.3×** |
+| `256B / cap=64` | 37.32 | 26.79 | 6.39 GiB/s | 38.12% | +38.0% | 5.0× |
+| `256B / cap=65536` | 42.78 | 23.38 | 5.57 GiB/s | 175.75% | **+41.0%** | 3.8× |
+| `1KB / cap=64` | 68.34 | 14.63 | 13.96 GiB/s | 65.41% | +6.8% | 2.8× |
+| `1KB / cap=65536` | 105.54 | 9.48 | 9.04 GiB/s | 216.45% | +13.8% | 2.5× |
+| `4KB / cap=64` | 196.48 | 5.09 | 19.42 GiB/s | 73.82% | +8.8% | +55.2% |
+| `4KB / cap=65536` | 578.99 | 1.73 | 6.59 GiB/s | 1202.00% | -3.4% | -13.1% |
+
+### 3. Uncontended Single-Thread
+
+#### 3a. Throughput (`ns/round-trip`)
+
+| Case | `ns/op` | `M ops/s` | Bandwidth | `spread` | vs It2 | vs Base |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `8B / cap=64` | 4.34 | 230.25 | 1.72 GiB/s | 13.94% | **3.4×** | **7.0×** |
+| `8B / cap=65536` | 4.25 | 235.35 | 1.75 GiB/s | 21.68% | **3.7×** | **7.3×** |
+| `64B / cap=64` | 8.14 | 122.80 | 7.32 GiB/s | 76.44% | **1.9×** | **4.0×** |
+| `64B / cap=65536` | 9.60 | 104.13 | 6.21 GiB/s | 336.26% | **5.8×** | **3.7×** |
+| `256B / cap=64` | 17.65 | 56.66 | 13.51 GiB/s | 58.03% | **+79.7%** | **2.5×** |
+| `256B / cap=65536` | 110.85 | 9.02 | 2.15 GiB/s | 125.46% | -12.1% | -38.2% |
+| `1KB / cap=64` | 77.31 | 12.94 | 12.34 GiB/s | 56.55% | +30.4% | **2.0×** |
+| `1KB / cap=65536` | 224.37 | 4.46 | 4.25 GiB/s | 150.76% | **2.3×** | +23.2% |
+| `4KB / cap=64` | 171.70 | 5.82 | 22.22 GiB/s | 67.27% | **+72.2%** | **2.4×** |
+| `4KB / cap=65536` | 1181.03 | 0.85 | 3.23 GiB/s | 100.02% | -34.1% | -24.1% |
+
+#### 3b. Isolated Op Latency (`push` / `pop`)
+
+| Case | `mean (ns)` | `p50 (ns)` | `p99 (ns)` | `p99.9 (ns)` | `max (ns)` | `p50 spread` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `push 8B / cap=64` | 0.73 | 0.87 | 1.74 | 1.74 | 1159.81 | 100.00% |
+| `pop 8B / cap=64` | 0.27 | 0.00 | 0.87 | 1.74 | 177.96 | 0.00% |
+| `push 8B / cap=65536` | 0.76 | 0.87 | 1.74 | 3.47 | 4800.69 | 300.00% |
+| `pop 8B / cap=65536` | 0.43 | 0.00 | 0.87 | 16.49 | 5048.97 | 0.00% |
+| `push 64B / cap=64` | 4.06 | 3.47 | 14.76 | 17.36 | 5407.50 | 100.00% |
+| `pop 64B / cap=64` | 3.99 | 3.47 | 6.08 | 14.76 | 1174.56 | 100.00% |
+| `push 64B / cap=65536` | 4.84 | 3.47 | 13.89 | 243.94 | 8358.24 | 100.00% |
+| `pop 64B / cap=65536` | 6.15 | 3.47 | 69.45 | 367.09 | 6230.48 | 75.00% |
+| `push 256B / cap=64` | 6.00 | 6.08 | 9.55 | 14.76 | 2941.18 | 42.86% |
+| `pop 256B / cap=64` | 10.06 | 9.55 | 14.76 | 70.17 | 6475.29 | 36.36% |
+| `push 256B / cap=65536` | 19.58 | 7.81 | 283.87 | 789.93 | 14386.44 | 188.89% |
+| `pop 256B / cap=65536` | 23.13 | 12.15 | 228.31 | 676.67 | 13922.00 | 92.86% |
+| `push 1KB / cap=64` | 18.87 | 18.23 | 21.70 | 33.86 | 3788.47 | 71.43% |
+| `pop 1KB / cap=64` | 37.74 | 36.46 | 41.67 | 84.21 | 13258.76 | 64.29% |
+| `push 1KB / cap=65536` | 92.58 | 57.30 | 675.96 | 1756.52 | 31407.63 | 230.30% |
+| `pop 1KB / cap=65536` | 97.02 | 95.49 | 500.90 | 1325.96 | 24214.40 | 139.09% |
+| `push 4KB / cap=64` | 54.18 | 49.48 | 95.49 | 247.07 | 10492.94 | 91.23% |
+| `pop 4KB / cap=64` | 120.57 | 112.86 | 188.38 | 1015.72 | 13786.58 | 70.77% |
+| `push 4KB / cap=65536` | 341.34 | 220.50 | 2102.28 | 5499.24 | 61174.51 | 172.05% |
+| `pop 4KB / cap=65536` | 443.12 | 351.59 | 1611.79 | 4000.30 | 38214.54 | 101.48% |
+
+### 4. Empty / Full Boundary Behavior (`cap=64`)
+
+#### 4a. Boundary Throughput
+
+| Case | `ns/op` | `M ops/s` | `spread` | vs It2 |
+| :--- | :---: | :---: | :---: | :---: |
+| `full_push 8B` | 1.70 | 588.02 | 43.69% | **+58.3%** |
+| `empty_pop 8B` | 0.61 | 1645.93 | 32.42% | **+73.3%** |
+| `full_push 64B` | 1.42 | 705.28 | 129.40% | **2.0×** |
+| `empty_pop 64B` | 0.60 | 1677.36 | 15.51% | +9.1% |
+| `full_push 256B` | 1.39 | 718.92 | 26.56% | **+78.6%** |
+| `empty_pop 256B` | 0.56 | 1789.40 | 24.73% | +14.9% |
+| `full_push 1KB` | 1.12 | 896.08 | 51.26% | **2.0×** |
+| `empty_pop 1KB` | 0.57 | 1745.80 | 9.80% | +0.1% |
+| `full_push 4KB` | 1.14 | 875.53 | 27.92% | **+87.7%** |
+| `empty_pop 4KB` | 0.57 | 1745.70 | 94.22% | +42.3% |
+
+#### 4b. Boundary Latency & Empty-Spin Contention
+
+| Case | `mean (ns)` | `p50 (ns)` | `p99 (ns)` | `p99.9 (ns)` | `max (ns)` | `p50 spread` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `full_push 8B` | 0.17 | 0.00 | 0.87 | 1.74 | 638.07 | 0.00% |
+| `empty_pop 8B` | 0.26 | 0.00 | 0.87 | 1.74 | 1160.67 | 0.00% |
+| `full_push 64B` | 0.09 | 0.00 | 0.87 | 0.87 | 1159.81 | 0.00% |
+| `empty_pop 64B` | 0.07 | 0.00 | 0.87 | 0.87 | 1159.81 | 0.00% |
+| `full_push 256B` | 0.18 | 0.00 | 0.87 | 1.74 | 4096.65 | 0.00% |
+| `empty_pop 256B` | 0.21 | 0.00 | 0.87 | 0.87 | 4646.17 | 0.00% |
+| `full_push 1KB` | 0.16 | 0.00 | 0.87 | 0.87 | 3963.82 | 0.00% |
+| `empty_pop 1KB` | 0.10 | 0.00 | 0.87 | 0.87 | 4298.05 | 0.00% |
+| `full_push 4KB` | 0.14 | 0.00 | 0.87 | 2.60 | 1159.81 | 0.00% |
+| `empty_pop 4KB` | 0.13 | 0.00 | 0.87 | 2.60 | 3706.86 | 0.00% |
+| `prod_push vs empty_spin (64B)` | 23.09 | 24.31 | 58.16 | 104.18 | 1117.27 | 82.14% |
+
+### Observations (Iteration 3 vs Iteration 2)
+
+#### Improvements & Mechanisms
+- **Concurrent `8B / cap=65536` hit `501 M ops/s` (`2`):** Throughput jumped **4.0×** vs Iteration 2 (`126.10 -> 501.14 M ops/s`, `2.00 ns/op`, **51×** vs Baseline `9.82 M/s`), and `64B / cap=65536` rose `+37.5%` (`42.80 -> 58.84 M ops/s`). Removing `DIV` from both cores' hot loops lets cached-index batching run at full L1/store-buffer speed.
+- **Single-thread `8B`–`64B` throughput surged 1.9×–5.8× (`3a`) and isolated `8B` `push`/`pop` dropped to `< 1 ns` (`3b`):** `8B / cap=64` climbed from `67.83 -> 230.25 M ops/s` (`4.34 ns/op`, **3.4×**) and `64B / cap=65536` jumped **5.8×** (`18.09 -> 104.13 M ops/s`). In `3b`, `push 8B` dropped `7.81 -> 0.87 ns` (**9.0×**) and `push 64B` dropped `12.15 -> 3.47 ns` (**3.5×**).
+- **`full_push` boundary tax eliminated (`4a`, `4b`):** `full_push` throughput doubled to `588–896 M ops/s` (`1.12–1.70 ns`), and isolated `full_push` `p50` collapsed from `7.81–8.68 ns` to `0.00 ns` (`mean=0.09–0.18 ns`, `p99=0.87 ns`), matching `empty_pop`.
+- **Empty-spin contention improved another 24% (`4b`):** `prod_push vs empty_spin (64B)` dropped from `p50=32.12 ns` / `p99=90.29 ns` to `p50=24.31 ns` / `p99=58.16 ns` (`-35.6%` `p99`).
+
+#### Remaining Characteristics & Tradeoffs
+
+| Observed Result | Probable Cause |
+| :--- | :--- |
+| **`Ping-Pong` `8B`–`64B` `p50` slightly higher (`114.16` / `127.18 ns`) with `26–39%` spread (`1`):** | Cross-core L3 coherence handoff (~100 ns) dominates 1-in-flight latency, and thermal/Turbo boost variance across 50 runs widened `p50 spread` (`38.91%`). |
+| **`8B / cap=64` concurrent (`63.75 M/s`) trails `cap=65536` (`501.14 M/s`) by 7.9× (`2`):** | At `cap=64`, Producer and Consumer wrap and exhaust their `front_cached_`/`rear_cached_` window every 64 items, triggering frequent cross-core `acquire` reloads on `front_`/`rear_`. |
 
 ---
 
