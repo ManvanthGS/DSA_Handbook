@@ -7,8 +7,12 @@
  */
 
 #include "data_structures/queue/spsc_queue.hpp"
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <gtest/gtest.h>
 #include <string>
+#include <thread>
 
 /**
  * @brief Test that a newly constructed queue is empty and not full.
@@ -242,6 +246,322 @@ TEST(SPSCQueueTest, SlidingWindowFullBoundaryWrapAround)
     {
         EXPECT_EQ(queue.try_pop(), i);
     }
+    EXPECT_TRUE(queue.empty());
+    EXPECT_FALSE(queue.full());
+}
+
+namespace
+{
+
+struct TestPayload
+{
+    uint64_t seq{0};
+    uint64_t tag{0};
+
+    static TestPayload make(uint64_t seq)
+    {
+        return {seq, seq * 0x9E3779B97F4A7C15ULL};
+    }
+
+    [[nodiscard]] bool isValidFor(uint64_t expectedSeq) const
+    {
+        return seq == expectedSeq && tag == expectedSeq * 0x9E3779B97F4A7C15ULL;
+    }
+};
+
+void runConcurrentTransferTest(uint32_t capacity,
+                               uint64_t itemCount,
+                               bool slowConsumer = false,
+                               bool slowProducer = false,
+                               bool tightSpin = false)
+{
+    SPSCQueue<TestPayload> queue(capacity);
+
+    uint64_t consumedCount = 0;
+    uint64_t expectedSeq = 1;
+    uint64_t observedBadSeq = 0;
+    uint64_t expectedBadSeq = 0;
+    bool integrityFailed = false;
+    std::atomic<int> readyCount{0};
+    std::atomic<bool> startFlag{false};
+    std::atomic<bool> stopRequested{false};
+
+    std::thread producer([&]() {
+        readyCount.fetch_add(1);
+        while (!startFlag.load())
+        {
+            std::this_thread::yield();
+        }
+
+        if (slowProducer)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        for (uint64_t seq = 1; seq <= itemCount && !stopRequested.load(); ++seq)
+        {
+            TestPayload payload = TestPayload::make(seq);
+            while (!queue.try_push(payload))
+            {
+                if (stopRequested.load())
+                {
+                    return;
+                }
+                if (!tightSpin)
+                {
+                    std::this_thread::yield();
+                }
+            }
+
+            if (slowProducer && (seq % 128 == 0))
+            {
+                std::this_thread::yield();
+            }
+        }
+    });
+
+    std::thread consumer([&]() {
+        readyCount.fetch_add(1);
+        while (!startFlag.load())
+        {
+            std::this_thread::yield();
+        }
+
+        if (slowConsumer)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        while (consumedCount < itemCount)
+        {
+            TestPayload item = queue.try_pop();
+            if (item.seq == 0)
+            {
+                if (!tightSpin)
+                {
+                    std::this_thread::yield();
+                }
+                continue;
+            }
+
+            if (!item.isValidFor(expectedSeq))
+            {
+                integrityFailed = true;
+                expectedBadSeq = expectedSeq;
+                observedBadSeq = item.seq;
+                stopRequested.store(true);
+                break;
+            }
+
+            ++expectedSeq;
+            ++consumedCount;
+
+            if (slowConsumer && (consumedCount % 128 == 0))
+            {
+                std::this_thread::yield();
+            }
+        }
+    });
+
+    while (readyCount.load() < 2)
+    {
+        std::this_thread::yield();
+    }
+    startFlag.store(true);
+
+    producer.join();
+    consumer.join();
+
+    EXPECT_FALSE(integrityFailed)
+        << "Expected seq " << expectedBadSeq << " but got " << observedBadSeq;
+    EXPECT_EQ(consumedCount, itemCount);
+    EXPECT_TRUE(queue.empty());
+    EXPECT_FALSE(queue.full());
+}
+
+} // namespace
+
+/**
+ * @brief Test concurrent SPSC transfer preserves strict FIFO order and payload integrity.
+ */
+TEST(SPSCQueueTest, ConcurrentTransferPreservesOrderAndIntegrity)
+{
+    runConcurrentTransferTest(64, 100000);
+}
+
+/**
+ * @brief Test concurrent SPSC transfer with capacity 1 for maximum boundary contention.
+ */
+TEST(SPSCQueueTest, ConcurrentTransferWithCapacityOne)
+{
+    runConcurrentTransferTest(1, 20000);
+}
+
+/**
+ * @brief Test concurrent SPSC transfer when consumer lags and producer hits full().
+ */
+TEST(SPSCQueueTest, ConcurrentTransferWithSlowConsumer)
+{
+    runConcurrentTransferTest(8, 10000, /*slowConsumer=*/true, /*slowProducer=*/false);
+}
+
+/**
+ * @brief Test concurrent SPSC transfer when producer lags and consumer spins on empty().
+ */
+TEST(SPSCQueueTest, ConcurrentTransferWithSlowProducer)
+{
+    runConcurrentTransferTest(8, 10000, /*slowConsumer=*/false, /*slowProducer=*/true);
+}
+
+/**
+ * @brief High-volume tight-spin stress test without yields to maximize race pressure.
+ */
+TEST(SPSCQueueTest, StressTestHighVolumeTightSpin)
+{
+    runConcurrentTransferTest(16,
+                              1000000,
+                              /*slowConsumer=*/false,
+                              /*slowProducer=*/false,
+                              /*tightSpin=*/true);
+}
+
+/**
+ * @brief Test concurrent SPSC transfer with heap-allocated std::string payloads.
+ */
+TEST(SPSCQueueTest, ConcurrentTransferWithNonTrivialString)
+{
+    constexpr uint32_t kCapacity = 8;
+    constexpr uint64_t kItemCount = 20000;
+    SPSCQueue<std::string> queue(kCapacity);
+
+    std::atomic<bool> stopRequested{false};
+    uint64_t consumedCount = 0;
+    bool mismatch = false;
+    std::string expectedBad;
+    std::string observedBad;
+
+    auto makePayload = [](uint64_t seq) {
+        return "spsc-non-sso-heap-payload-sequence-" + std::to_string(seq);
+    };
+
+    std::thread producer([&]() {
+        for (uint64_t seq = 1; seq <= kItemCount && !stopRequested.load(); ++seq)
+        {
+            std::string value = makePayload(seq);
+            while (!queue.try_push(value))
+            {
+                if (stopRequested.load())
+                {
+                    return;
+                }
+            }
+        }
+    });
+
+    std::thread consumer([&]() {
+        uint64_t expectedSeq = 1;
+        while (consumedCount < kItemCount)
+        {
+            std::string item = queue.try_pop();
+            if (item.empty())
+            {
+                continue;
+            }
+
+            std::string expected = makePayload(expectedSeq);
+            if (item != expected)
+            {
+                mismatch = true;
+                expectedBad = expected;
+                observedBad = item;
+                stopRequested.store(true);
+                break;
+            }
+
+            ++expectedSeq;
+            ++consumedCount;
+        }
+    });
+
+    producer.join();
+    consumer.join();
+
+    EXPECT_FALSE(mismatch) << "Expected '" << expectedBad << "' but got '" << observedBad
+                           << "'";
+    EXPECT_EQ(consumedCount, kItemCount);
+    EXPECT_TRUE(queue.empty());
+}
+
+/**
+ * @brief Test repeated concurrent empty->full->empty burst waves across threads.
+ */
+TEST(SPSCQueueTest, ConcurrentBurstAndDrainWaves)
+{
+    constexpr uint32_t kCapacity = 16;
+    constexpr uint64_t kWaves = 200;
+    SPSCQueue<uint64_t> queue(kCapacity);
+
+    std::atomic<uint64_t> wavePhase{0};
+    std::atomic<bool> stopRequested{false};
+    bool mismatch = false;
+    uint64_t totalConsumed = 0;
+
+    std::thread producer([&]() {
+        uint64_t seq = 1;
+        for (uint64_t wave = 1; wave <= kWaves && !stopRequested.load(); ++wave)
+        {
+            for (uint32_t i = 0; i < kCapacity; ++i)
+            {
+                while (!queue.try_push(seq))
+                {
+                    if (stopRequested.load())
+                    {
+                        return;
+                    }
+                }
+                ++seq;
+            }
+            wavePhase.store(wave);
+            while (wavePhase.load() != 0 && !stopRequested.load())
+            {
+                std::this_thread::yield();
+            }
+        }
+    });
+
+    std::thread consumer([&]() {
+        uint64_t expectedSeq = 1;
+        for (uint64_t wave = 1; wave <= kWaves; ++wave)
+        {
+            while (wavePhase.load() != wave)
+            {
+                std::this_thread::yield();
+            }
+
+            for (uint32_t i = 0; i < kCapacity; ++i)
+            {
+                uint64_t val = 0;
+                while ((val = queue.try_pop()) == 0)
+                {
+                }
+                if (val != expectedSeq)
+                {
+                    mismatch = true;
+                    stopRequested.store(true);
+                    return;
+                }
+                ++expectedSeq;
+                ++totalConsumed;
+            }
+            wavePhase.store(0);
+        }
+    });
+
+    producer.join();
+    consumer.join();
+
+    EXPECT_FALSE(mismatch);
+    EXPECT_EQ(totalConsumed, kWaves * kCapacity);
     EXPECT_TRUE(queue.empty());
     EXPECT_FALSE(queue.full());
 }

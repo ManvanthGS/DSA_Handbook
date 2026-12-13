@@ -25,3 +25,6 @@ target_link_libraries(dsa_app PRIVATE dsa_lib)
 # Enable Test Framework
 enable_testing()
 add_subdirectory(tests)
+
+# Enable Benchmarks
+add_subdirectory(benchmarks)

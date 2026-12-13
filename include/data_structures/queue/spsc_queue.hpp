@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 
@@ -9,8 +10,8 @@ class SPSCQueue
   private:
     uint32_t capacity;
     std::unique_ptr<T[]> buffer;
-    uint32_t front{0};
-    uint32_t rear{0};
+    std::atomic<uint32_t> front{0};
+    std::atomic<uint32_t> rear{0};
 
   public:
     explicit SPSCQueue(uint32_t capacity) : capacity(capacity + 1)
